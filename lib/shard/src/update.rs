@@ -1435,7 +1435,7 @@ mod test {
         let new_bytes: Vec<u8> = new_vector.iter().flat_map(|v| v.to_le_bytes()).collect();
         let payload: segment::types::Payload = payload_json! {"city": "Berlin"};
 
-        let points = vec![
+        let points = [
             PointStructRawPersisted {
                 id: 1.into(),
                 vectors: vec![(DEFAULT_VECTOR_NAME.to_owned(), new_bytes.clone())],
