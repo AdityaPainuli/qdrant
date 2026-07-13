@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
-use gridstore::GridstoreReader;
+use gridstore::BlobstoreReader;
 
 use super::ReadOnlySparseVectorStorage;
 use crate::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
@@ -15,8 +15,8 @@ impl<S: UniversalRead> ReadOnlySparseVectorStorage<S> {
     /// Absent files are skipped rather than reported: the subsequent open is
     /// the one to produce the error.
     pub fn preopen(fs: &impl CachedReadFs<File = S>, path: &Path) -> OperationResult<()> {
-        // Gridstore reader
-        GridstoreReader::<StoredSparseVector, S>::preopen(
+        // Blobstore reader
+        BlobstoreReader::<StoredSparseVector, S>::preopen(
             fs,
             path.join(STORAGE_DIRNAME),
             Populate::No,
@@ -36,12 +36,12 @@ impl<S: UniversalRead> ReadOnlySparseVectorStorage<S> {
     /// Open the read-only counterpart of the mmap sparse storage at `path`,
     /// threading every file open through `fs`; reads the existing layout but
     /// creates and writes nothing. `next_point_offset` is reconstructed like the
-    /// writable storage on reopen: the highest deleted id or the Gridstore
+    /// writable storage on reopen: the highest deleted id or the Blobstore
     /// pointer count, whichever is larger.
     pub fn open(fs: &impl UniversalReadFs<File = S>, path: &Path) -> OperationResult<Self> {
         // Sparse vector storage is not used during search
         let populate = Populate::No;
-        let storage = GridstoreReader::<StoredSparseVector, S>::open(
+        let storage = BlobstoreReader::<StoredSparseVector, S>::open(
             fs,
             path.join(STORAGE_DIRNAME),
             populate,
