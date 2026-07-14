@@ -329,9 +329,93 @@ pub struct PointStructRawPersisted {
     /// Point id
     pub id: PointIdType,
     /// All named vectors of the point, storage-native bytes per vector name
+    #[serde(with = "raw_vectors_serde")]
     pub vectors: Vec<(VectorNameBuf, Vec<u8>)>,
     /// Payload values (optional)
     pub payload: Option<Payload>,
+}
+
+/// Serde helper for [`PointStructRawPersisted::vectors`].
+///
+/// By default serde serializes `Vec<u8>` as a sequence of integers, which in
+/// CBOR (used for the WAL) costs ~2x for high-entropy data such as raw vector
+/// bytes. This module forces each blob through `serialize_bytes` so it is
+/// encoded as a compact byte string (~1x overhead) instead.
+mod raw_vectors_serde {
+    use std::fmt;
+
+    use segment::types::VectorNameBuf;
+    use serde::de::{self, Deserializer, SeqAccess, Visitor};
+    use serde::ser::{SerializeSeq, Serializer};
+
+    /// Reference wrapper that serializes a byte slice as a byte string.
+    struct BytesRef<'a>(&'a [u8]);
+
+    impl serde::Serialize for BytesRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    pub fn serialize<S: Serializer>(
+        vectors: &[(VectorNameBuf, Vec<u8>)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(vectors.len()))?;
+        for (name, bytes) in vectors {
+            seq.serialize_element(&(name, BytesRef(bytes)))?;
+        }
+        seq.end()
+    }
+
+    /// Owned wrapper that deserializes a byte string into a `Vec<u8>`.
+    struct ByteVec(Vec<u8>);
+
+    impl<'de> serde::Deserialize<'de> for ByteVec {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ByteVecVisitor;
+
+            impl<'de> Visitor<'de> for ByteVecVisitor {
+                type Value = Vec<u8>;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                    formatter.write_str("a byte string")
+                }
+
+                fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                    Ok(value.to_vec())
+                }
+
+                fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
+                    Ok(value)
+                }
+
+                /// Formats that lack a native byte-string type (e.g. JSON) fall
+                /// back to a sequence of integers; accept those too.
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(byte) = seq.next_element()? {
+                        bytes.push(byte);
+                    }
+                    Ok(bytes)
+                }
+            }
+
+            deserializer
+                .deserialize_byte_buf(ByteVecVisitor)
+                .map(ByteVec)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<(VectorNameBuf, Vec<u8>)>, D::Error> {
+        let raw: Vec<(VectorNameBuf, ByteVec)> = serde::Deserialize::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(|(name, bytes)| (name, bytes.0))
+            .collect())
+    }
 }
 
 impl From<SegmentRecordRaw> for PointStructRawPersisted {
@@ -1006,6 +1090,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_persisted_vectors_use_compact_byte_string() {
+        // High-entropy payload: byte value == (index % 256), most bytes >= 24.
+        let blob: Vec<u8> = (0..4096u32).map(|i| i as u8).collect();
+        let point = PointStructRawPersisted {
+            id: 1.into(),
+            vectors: vec![("dense".to_string(), blob.clone())],
+            payload: None,
+        };
+
+        let encoded = serde_cbor::to_vec(&point).unwrap();
+        // A byte string is ~1x; an integer array would be ~1.9x for this data.
+        // Guard well below the naive-array size (>7800 bytes for 4096 bytes).
+        assert!(
+            encoded.len() < blob.len() + 128,
+            "expected compact byte-string encoding, got {} bytes for a {}-byte blob",
+            encoded.len(),
+            blob.len(),
+        );
+
+        // Round-trips losslessly.
+        let decoded: PointStructRawPersisted = serde_cbor::from_slice(&encoded).unwrap();
+        assert!(decoded == point, "round-trip mismatch");
+    }
 
     fn dense(v: f32) -> VectorPersisted {
         VectorPersisted::Dense(vec![v])
